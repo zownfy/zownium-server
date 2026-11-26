@@ -41,6 +41,10 @@ const norm = k => { const d = decodeKey(k); return d ? d.canon : String(k || "")
 /* ---------- state ---------- */
 let db = { revoked: {}, sessions: {} }; // revoked[key]=ts ; sessions[key]={sid,player,last,ip}
 try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, "utf8"))); } catch (e) {}
+// Render free disk is wiped on every restart/redeploy, so data.json (and the revoked list) is lost.
+// REVOKED_KEYS env var (comma separated keys) is re-applied on every start so revokes survive restarts.
+for (const k of String(process.env.REVOKED_KEYS || "").split(",")) { const n = norm(k.trim()); if (n) db.revoked[n] = db.revoked[n] || Date.now(); }
+const kicked = new Map(); // sid -> ts : kicked/logged-out sessions may not silently reclaim the key
 let dirty = false;
 const save = () => { dirty = true; };
 setInterval(() => {
@@ -56,7 +60,7 @@ function limited(ip, max = 60) {
   if (!r || now - r[1] > 60000) { r = [0, now]; rl.set(ip, r); }
   return ++r[0] > max;
 }
-setInterval(() => rl.clear(), 300000).unref();
+setInterval(() => { rl.clear(); const t = Date.now() - 3600000; for (const [s, ts] of kicked) if (ts < t) kicked.delete(s); }, 300000).unref();
 
 function send(res, code, obj) {
   const s = JSON.stringify(obj);
@@ -67,6 +71,7 @@ function body(req) {
   return new Promise(r => {
     let d = ""; req.on("data", c => { d += c; if (d.length > 4096) req.destroy(); });
     req.on("end", () => { try { r(JSON.parse(d || "{}")); } catch (e) { r({}); } });
+    req.on("close", () => r({})); req.on("error", () => r({}));
   });
 }
 function checkKey(raw) {
@@ -98,8 +103,8 @@ const routes = {
     if (c.err) return send(res, 200, { ok: false, error: c.err });
     if (!c.d.once) return send(res, 200, { ok: true, exp: c.d.exp });
     const cur = db.sessions[c.k];
-    if (live(cur) && cur.sid === j.sid) { cur.last = Date.now(); save(); return send(res, 200, { ok: true, exp: c.d.exp }); }
-    if (!live(cur) && j.sid) { // our session lapsed (e.g. network blip) and nobody took it: reclaim
+    if (live(cur) && cur.sid === j.sid) { cur.last = Date.now(); return send(res, 200, { ok: true, exp: c.d.exp }); }
+    if (!live(cur) && j.sid && !kicked.has(j.sid)) { // our session lapsed (e.g. network blip) and nobody took it: reclaim
       db.sessions[c.k] = { sid: j.sid, player: cur ? cur.player : "", last: Date.now(), ip }; save();
       return send(res, 200, { ok: true, exp: c.d.exp });
     }
@@ -107,15 +112,15 @@ const routes = {
   },
   "POST /logout": async (req, res) => {
     const j = await body(req); const k = norm(j.key); const cur = db.sessions[k];
-    if (cur && cur.sid === j.sid) { delete db.sessions[k]; save(); }
+    if (cur && cur.sid === j.sid) { kicked.set(cur.sid, Date.now()); delete db.sessions[k]; save(); }
     return send(res, 200, { ok: true });
   },
   "GET /health": async (req, res) => send(res, 200, { ok: true, sessions: Object.keys(db.sessions).length }),
 
   /* admin: header  x-admin-token: <ADMIN_TOKEN> */
-  "POST /admin/revoke": async (req, res) => { const j = await body(req); const k = norm(j.key); db.revoked[k] = Date.now(); delete db.sessions[k]; save(); send(res, 200, { ok: true }); },
+  "POST /admin/revoke": async (req, res) => { const j = await body(req); const k = norm(j.key); db.revoked[k] = Date.now(); if (db.sessions[k]) kicked.set(db.sessions[k].sid, Date.now()); delete db.sessions[k]; save(); send(res, 200, { ok: true }); },
   "POST /admin/unrevoke": async (req, res) => { const j = await body(req); delete db.revoked[norm(j.key)]; save(); send(res, 200, { ok: true }); },
-  "POST /admin/kick": async (req, res) => { const j = await body(req); delete db.sessions[norm(j.key)]; save(); send(res, 200, { ok: true }); },
+  "POST /admin/kick": async (req, res) => { const j = await body(req); const k = norm(j.key); if (db.sessions[k]) kicked.set(db.sessions[k].sid, Date.now()); delete db.sessions[k]; save(); send(res, 200, { ok: true }); },
   "GET /admin/sessions": async (req, res) => send(res, 200, { ok: true, revoked: Object.keys(db.revoked).length,
     sessions: Object.entries(db.sessions).filter(([, s]) => live(s)).map(([k, s]) => ({ key: k.replace(/(.{5})/g, "$1-").slice(0, -1), player: s.player, ip: s.ip, secondsAgo: Math.round((Date.now() - s.last) / 1000) })) }),
 };
@@ -134,4 +139,8 @@ http.createServer(async (req, res) => {
   try { await h(req, res, ip); } catch (e) { send(res, 500, { ok: false, error: "SERVER_ERROR" }); }
 }).listen(PORT, () => console.log("Zownium key server on :" + PORT));
 
+process.on("uncaughtException", e => console.error("uncaught", e && e.message));
+process.on("unhandledRejection", e => console.error("unhandled", e && e.message));
+
 module.exports = { decodeKey };
+                         
